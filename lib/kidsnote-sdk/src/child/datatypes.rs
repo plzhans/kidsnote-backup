@@ -20,8 +20,11 @@ pub struct ChildReportDataResponse {
     pub author: ChildReportAuthorResponse,
     pub author_name: String,
     pub center: Option<u64>,
-    pub cls: u64,
-    pub class_name: String,
+    // 반 정보가 없는 알림장이 있다 (예: 반 배정 전)
+    #[serde(default)]
+    pub cls: Option<u64>,
+    #[serde(default)]
+    pub class_name: Option<String>,
     pub child: u64,
     pub child_name: String,
     pub child_picture: Option<ResourceImageResponse>,
