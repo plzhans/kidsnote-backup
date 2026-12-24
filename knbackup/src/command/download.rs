@@ -119,7 +119,7 @@ pub struct DownloadSource {
     pub report_content: Option<String>,
     pub author_name: String,
     pub center_name: Option<String>,
-    pub class_id: u64,
+    pub class_id: Option<u64>,
     pub class_name: String,
     pub child_id: u64,
     pub child_name: String,
@@ -236,6 +236,10 @@ impl DownloadCommand {
                 self.config.save(self.args.config_path.clone());
 
                 for child in me.children {
+                    if child.id == 0 {
+                        log::warn!(target:"myinfo", "child without id skipped.");
+                        continue;
+                    }
                     log::info!(target:"myinfo", "[child][{}] center look up.", child.name);
                     let mut center_map = HashMap::new();
                     for enroll in child.enrollment {
@@ -315,18 +319,35 @@ impl DownloadCommand {
             loop_count += 1;
 
             log::info!(target: "report", "[Child][{}][report] look up. page={:?}, ds={:?}, de={:?}", child_name, report_options.page, report_options.date_start, report_options.date_end);
-            match self
+            // 일시적인 오류는 몇 번 다시 시도한다
+            let mut reports = self
                 .kidsnote_sdk
                 .child()
                 .get_reports(child_id, Some(report_options.clone()))
-                .await
-            {
+                .await;
+            for retry in 1..=3 {
+                if reports.is_ok() {
+                    break;
+                }
+                log::warn!(target: "report", "[Child][{}][report] look up retry {}.", child_name, retry);
+                tokio::time::sleep(Duration::from_secs(3 * retry)).await;
+                reports = self
+                    .kidsnote_sdk
+                    .child()
+                    .get_reports(child_id, Some(report_options.clone()))
+                    .await;
+            }
+            match reports {
                 Ok(report_result) => {
                     report_options.page = report_result.next.clone();
 
                     if !report_result.results.is_empty() {
                         let mut download_sources = Vec::new();
                         for report in report_result.results {
+                            if report.id == 0 {
+                                log::warn!(target: "report", "[Child][{}][report] report without id skipped.", child_name);
+                                continue;
+                            }
                             let center_name = report.center
                                 .and_then(|f| center_map.get(&f).cloned())
                                 .or(Some(String::from("")));
@@ -339,7 +360,7 @@ impl DownloadCommand {
                                 author_name: report.author_name,
                                 center_name: center_name,
                                 class_id: report.cls,
-                                class_name: report.class_name.clone(),
+                                class_name: report.class_name.clone().unwrap_or_default(),
                                 child_id,
                                 child_name: child_name.clone(),
                                 attached_images: report.attached_images,
@@ -464,8 +485,12 @@ impl DownloadCommand {
             // 이미지 다운로드 받기
             let file_time = FileTime::from_unix_time(source.report_date.timestamp(), 0);
             for image in source.attached_images {
-                let original_file = Path::new(&image.original_file_name);
-                let extension = original_file
+                if image.id == 0 || image.original.trim().is_empty() {
+                    log::warn!(target: "report", "[Child][{}][report][{}] image without id or url skipped.", source.child_name, source.source_id);
+                    continue;
+                }
+                // 기존 파일 이름과 같아야 해서 예전 규칙(없으면 png)을 유지한다
+                let extension = Path::new(&image.original_file_name)
                     .extension()
                     .and_then(|e| e.to_str())
                     .unwrap_or("png");
