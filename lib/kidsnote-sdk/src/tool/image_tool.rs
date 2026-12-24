@@ -1,12 +1,13 @@
 use std::{fs::{self, File}, io::Write};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use filetime::FileTime;
 use image::{Rgb, RgbImage};
 use little_exif::{exif_tag::ExifTag, metadata::Metadata};
 use rusttype::{Font, Scale};
 
 use crate::auth::error_types::AuthError;
+use crate::tool::xmp_tool::{XmpTags, XmpTool};
 
 pub struct ImageTool {}
 
@@ -18,6 +19,7 @@ impl ImageTool {
         contents: &Vec<&str>,
         file_path: &str,
         file_date: DateTime<Utc>,
+        tags: Option<&XmpTags>,
     ) -> Result<(), AuthError> {
         let final_title = match center_name {
             Some(center_name) 
@@ -100,14 +102,19 @@ impl ImageTool {
         img.save(file_path).expect("Unable to save image");
 
         // exif : https://www.awaresystems.be/imaging/tiff/tifftags/privateifd/exif.html
+        // EXIF 날짜는 YYYY:MM:DD HH:MM:SS, 현지(한국) 시각
+        let kst = FixedOffset::east_opt(9 * 3600).unwrap();
         let mut metadata = Metadata::new();
-        metadata.set_tag(
-            ExifTag::DateTimeOriginal(file_date.format("%Y-%m-%d %H:%M:%S").to_string()),
-        );
-        metadata.set_tag(
-            ExifTag::DateTimeOriginal(file_date.format("%Y-%m-%d %H:%M:%S").to_string())
-        );
+        metadata.set_tag(ExifTag::DateTimeOriginal(
+            file_date.with_timezone(&kst).format("%Y:%m:%d %H:%M:%S").to_string(),
+        ));
         metadata.write_to_file(std::path::Path::new(file_path)).expect("image esif write fail.");
+
+        if let Some(tags) = tags {
+            if let Err(err) = XmpTool::apply_to_file(std::path::Path::new(file_path), tags) {
+                log::warn!("xmp tag skip. path={}, {}", file_path, err);
+            }
+        }
 
         // 파일 날짜
         let file_time = FileTime::from_unix_time(file_date.timestamp(), 0);

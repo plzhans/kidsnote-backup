@@ -37,8 +37,26 @@ Options:
       --date-end <End Date>            Backup end date
   -o, --output-path <Output Path>      [default: ./output]
   -t, --test                           
+      --retag                          이미 받은 사진에도 태그(XMP 키워드, 설명)를 다시 넣는다. 기존 사진 정리용
   -h, --help                           Print help
 ```
+
+### 사진 태그
+
+- 받은 JPEG 사진에 XMP 태그를 넣는다. Synology Photos 등에서 태그와 설명으로 보인다.
+  - 키워드: `키즈노트`, `알림장`, 아이 이름, 반 이름, 원 이름, `<연도>년`
+  - 설명: `2026년 12월 4일 알림장 · <반 이름>` (작성자, 교사 이름은 개인정보라 넣지 않는다)
+- 원본 EXIF(촬영 기종, 촬영 시각, GPS 위치)는 그대로 둔다. 파일에 이미 XMP가 있으면 지우지 않고 우리 블록만 넣는다.
+- 받는 중에는 `<파일>.part`에 쓰고 다 받은 뒤 이름을 바꾼다. 최종 파일이 있으면 건너뛴다 (태그를 넣으면 크기가 바뀌므로 크기는 비교하지 않는다).
+- 기존 사진 정리: `knbackup download --retag -o <경로>` (기간을 안 주면 전체)
+
+## 릴리스 파일
+
+| 플랫폼 | 파일 | 요구 사항 |
+|---|---|---|
+| Linux x86_64 | `knbackup_release_<버전>_linux_x86_64.tar.gz` | glibc 2.39 이상, OpenSSL 3 (Ubuntu 24.04 빌드) |
+| Linux x86_64 (glibc 2.36) | `knbackup_release_<버전>_linux_x86_64_glibc2.36.tar.gz` | glibc 2.36 이상, OpenSSL 3 (Debian 12 빌드). glibc가 오래된 시스템용 |
+| Windows x86_64 | `knbackup_release_<버전>_windows64.zip` | Windows 64bit |
 
 ## Example
 
