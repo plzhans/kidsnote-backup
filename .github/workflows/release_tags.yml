@@ -11,9 +11,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Check out
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
     - name: Set up cargo cache
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       continue-on-error: false
       with:
         path: |
@@ -47,15 +47,15 @@ jobs:
       run: |
         cargo test
 
-  # Build Linux
+  # Build Linux x86_64 (glibc 2.39+)
   build_linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: build_test
     steps:
     - name: Check out
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
     - name: Set up cargo cache
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       continue-on-error: false
       with:
         path: |
@@ -63,28 +63,57 @@ jobs:
           ~/.cargo/registry/index/
           ~/.cargo/registry/cache/
           ~/.cargo/git/db/
-          target/            
+          target/
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
         restore-keys: ${{ runner.os }}-cargo-build
     - name: Build Cargo Release - Linux
-      run: | 
+      run: |
         cargo build --release
-        tar -cvzf knbackup_linux.tar.gz -C ./target/release knbackup
+        tar -cvzf knbackup_linux_x86_64.tar.gz -C ./target/release knbackup
     - name: Upload binary file for linux.
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       with:
-        name: knbackup_linux.tar.gz
-        path: knbackup_linux.tar.gz
-  
+        name: knbackup_linux_x86_64.tar.gz
+        path: knbackup_linux_x86_64.tar.gz
+
+  # Build Linux x86_64 (glibc 2.36+)
+  build_linux_glibc236:
+    runs-on: ubuntu-latest
+    container: rust:1-bookworm
+    needs: build_test
+    steps:
+    - name: Check out
+      uses: actions/checkout@v4
+    - name: Set up cargo cache
+      uses: actions/cache@v4
+      continue-on-error: false
+      with:
+        path: |
+          /usr/local/cargo/registry/index/
+          /usr/local/cargo/registry/cache/
+          /usr/local/cargo/git/db/
+          target/
+        key: bookworm-cargo-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: bookworm-cargo-build
+    - name: Build Cargo Release - Linux glibc 2.36
+      run: |
+        cargo build --release
+        tar -cvzf knbackup_linux_x86_64_glibc2.36.tar.gz -C ./target/release knbackup
+    - name: Upload binary file for Linux glibc 2.36.
+      uses: actions/upload-artifact@v4
+      with:
+        name: knbackup_linux_x86_64_glibc2.36.tar.gz
+        path: knbackup_linux_x86_64_glibc2.36.tar.gz
+
   # Build Windows
   build_windows64:
     needs: [build_test]
     runs-on: windows-latest
     steps:
     - name: Check out
-      uses: actions/checkout@v3
+      uses: actions/checkout@v4
     - name: Set up cargo cache
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       continue-on-error: false
       with:
         path: |
@@ -101,26 +130,30 @@ jobs:
         Move-Item -Path "target\release\knbackup.exe" -Destination ".\"
         Compress-Archive -Path knbackup.exe -Destination knbackup_windows64.zip 
     - name: Upload binary file for Windows.
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       with:
         name: knbackup_windows64.zip
         path: knbackup_windows64.zip
   
   # Release publish
   release_create:
-    needs: [build_linux, build_windows64]
+    needs: [build_linux, build_linux_glibc236, build_windows64]
     runs-on: ubuntu-latest
     permissions: write-all
     steps:
       - name: Extract tag without prefix
         id: extract_tag
-        run: echo ::set-output name=TAG_WITHOUT_PREFIX::${GITHUB_REF/refs\/tags\/release\//}
+        run: echo "TAG_WITHOUT_PREFIX=${GITHUB_REF/refs\/tags\/release\//}" >> "$GITHUB_OUTPUT"
       - name: Download binary file for Linux.
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@v4
         with:
-          name: knbackup_linux.tar.gz
+          name: knbackup_linux_x86_64.tar.gz
+      - name: Download binary file for Linux glibc 2.36.
+        uses: actions/download-artifact@v4
+        with:
+          name: knbackup_linux_x86_64_glibc2.36.tar.gz
       - name: Download binary file for Windows.
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@v4
         with:
           name: knbackup_windows64.zip
       - name: Create Release
@@ -131,7 +164,14 @@ jobs:
         with:
           tag_name: ${{ github.ref }}
           release_name: Release ${{ steps.extract_tag.outputs.tag_without_prefix }}
-          body: New Release
+          body: |
+            ## 다운로드
+
+            | 플랫폼 | 파일 | 요구 사항 |
+            |---|---|---|
+            | Linux x86_64 | `knbackup_release_${{ steps.extract_tag.outputs.tag_without_prefix }}_linux_x86_64.tar.gz` | glibc 2.39 이상, OpenSSL 3 (Ubuntu 24.04 빌드) |
+            | Linux x86_64 (glibc 2.36) | `knbackup_release_${{ steps.extract_tag.outputs.tag_without_prefix }}_linux_x86_64_glibc2.36.tar.gz` | glibc 2.36 이상, OpenSSL 3 (Debian 12 빌드). glibc가 오래된 시스템용 |
+            | Windows x86_64 | `knbackup_release_${{ steps.extract_tag.outputs.tag_without_prefix }}_windows64.zip` | Windows 64bit |
           draft: false
           prerelease: true
       - name: Upload Release Artifact - Linux release
@@ -141,8 +181,18 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: knbackup_linux.tar.gz
-          asset_name: knbackup_release_${{ steps.extract_tag.outputs.tag_without_prefix }}_linux.tar.gz
+          asset_path: knbackup_linux_x86_64.tar.gz
+          asset_name: knbackup_release_${{ steps.extract_tag.outputs.tag_without_prefix }}_linux_x86_64.tar.gz
+          asset_content_type: application/gzip
+      - name: Upload Release Artifact - Linux glibc 2.36 release
+        id: upload-release-asset-linux-glibc236
+        uses: actions/upload-release-asset@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          upload_url: ${{ steps.create_release.outputs.upload_url }}
+          asset_path: knbackup_linux_x86_64_glibc2.36.tar.gz
+          asset_name: knbackup_release_${{ steps.extract_tag.outputs.tag_without_prefix }}_linux_x86_64_glibc2.36.tar.gz
           asset_content_type: application/gzip
       - name: Upload Release Artifact - Windows release
         id: upload-release-asset-windows
