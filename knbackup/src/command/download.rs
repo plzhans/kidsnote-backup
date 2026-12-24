@@ -3,7 +3,8 @@ use clap::Parser;
 use filetime::FileTime;
 use kidsnote_sdk::{
     auth::error_types::AuthError, child::datatypes::GetReportsParam, options::KidsnoteOptions,
-    resource::datatypes::ResourceImageResponse, tool::image_tool::ImageTool,
+    resource::datatypes::ResourceImageResponse,
+    tool::{image_tool::ImageTool, xmp_tool::{XmpTags, XmpTool}},
     user::datatypes::MeInfoResponse, KidsnoteSdk,
 };
 
@@ -72,6 +73,10 @@ pub struct DownloadArgs {
 
     #[arg(short = 't', long = "test")]
     pub test: bool,
+
+    /// 이미 받은 사진에도 태그를 넣는다
+    #[arg(long = "retag")]
+    pub retag: bool,
 }
 
 impl DownloadArgs {
@@ -86,6 +91,7 @@ impl DownloadArgs {
             date_end: None,
             output_dir: "./output".to_string(),
             test: false,
+            retag: false,
         }
     }
 
@@ -118,6 +124,37 @@ pub struct DownloadSource {
     pub child_id: u64,
     pub child_name: String,
     pub attached_images: Vec<ResourceImageResponse>,
+}
+
+impl DownloadSource {
+    fn xmp_tags(&self) -> XmpTags {
+        let kst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+        let local_date = self.report_date.with_timezone(&kst);
+        let mut keywords = vec![
+            String::from("키즈노트"),
+            self.source_type.clone(),
+            self.child_name.clone(),
+            self.class_name.clone(),
+        ];
+        if let Some(center_name) = &self.center_name {
+            keywords.push(center_name.clone());
+        }
+        keywords.push(format!("{}년", local_date.format("%Y")));
+        XmpTags {
+            keywords,
+            // 작성자(교사 이름)는 개인정보라 넣지 않음
+            description: Some(if self.class_name.trim().is_empty() {
+                format!("{} {}", local_date.format("%Y년 %-m월 %-e일"), self.source_type)
+            } else {
+                format!(
+                    "{} {} · {}",
+                    local_date.format("%Y년 %-m월 %-e일"),
+                    self.source_type,
+                    self.class_name
+                )
+            }),
+        }
+    }
 }
 
 pub struct DownloadCommand {
@@ -341,6 +378,8 @@ impl DownloadCommand {
 
     async fn step_child_report_sourece_download(&mut self, sources: Vec<DownloadSource>) {
         for source in sources {
+            let tags = source.xmp_tags();
+
             // 알림장 텍스트 변환해서 저장
             let title = format!(
                 "제목 : {} {}",
@@ -407,6 +446,7 @@ impl DownloadCommand {
                                     &new_contents,
                                     output_file,
                                     source.report_date,
+                                    Some(&tags),
                                 ) {
                                     Ok(_) => {
                                         log::info!(target: "report", "[Child][{}][report][{}][Content] Convert text to image and save.", source.child_name, source.source_id);
@@ -447,9 +487,9 @@ impl DownloadCommand {
                             .resource()
                             .download_image(
                                 &image.original,
-                                image.file_size,
                                 file_time,
                                 output_file,
+                                Some(&tags),
                             )
                             .await
                         {
@@ -457,6 +497,12 @@ impl DownloadCommand {
                                 if download_result {
                                     log::info!(target: "report", "[Child][{}][report][{}][Image][{}] download.", source.child_name, source.source_id, image.id);
                                     log::debug!(target: "report", "File created. path={}", output_file);
+                                } else if self.args.retag && XmpTool::is_supported(Path::new(output_file)) {
+                                    match XmpTool::apply_to_file(Path::new(output_file), &tags) {
+                                        Ok(true) => log::info!(target: "report", "[Child][{}][report][{}][Image][{}] retag.", source.child_name, source.source_id, image.id),
+                                        Ok(false) => log::info!(target: "report", "[Child][{}][report][{}][Image][{}] retag skip (same).", source.child_name, source.source_id, image.id),
+                                        Err(err) => log::error!(target: "report", "[Child][{}][report][{}][Image][{}] retag error. {}", source.child_name, source.source_id, image.id, err),
+                                    }
                                 } else {
                                     log::info!(target: "report", "[Child][{}][report][{}][Image][{:?}] download skip.", source.child_name, source.source_id, image.id);
                                     log::debug!(target: "report", "File skip. path={}", output_file);

@@ -107,6 +107,7 @@ mod tests {
             &texts,
             "./test.png",
             file_time,
+            None,
         );
     }
 }
