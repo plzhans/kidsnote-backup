@@ -35,7 +35,7 @@ Options:
       --config <Config File Path>      [default: ~/.knbackup/config.toml]
       --date-start <Start Date>        Backup start date
       --date-end <End Date>            Backup end date
-  -o, --output-path <Output Path>      [default: ./output]
+  -o, --output-path <Output Path>      저장 경로. 설정 파일의 아이별 path가 있으면 그쪽이 우선 (기본 ./output)
   -t, --test                           
       --retag                          이미 받은 사진에도 태그(XMP 키워드, 설명)를 다시 넣는다. 기존 사진 정리용
   -h, --help                           Print help
@@ -49,6 +49,44 @@ Options:
 - 원본 EXIF(촬영 기종, 촬영 시각, GPS 위치)는 그대로 둔다. 파일에 이미 XMP가 있으면 지우지 않고 우리 블록만 넣는다.
 - 받는 중에는 `<파일>.part`에 쓰고 다 받은 뒤 이름을 바꾼다. 최종 파일이 있으면 건너뛴다 (태그를 넣으면 크기가 바뀌므로 크기는 비교하지 않는다).
 - 기존 사진 정리: `knbackup download --retag -o <경로>` (기간을 안 주면 전체)
+
+### 저장 위치
+
+```
+<저장 경로>/키즈노트 <아이 이름>/알림장/<YYYY>/<MM>/
+  20240301_홍길동_알림장_<알림장id>.txt           알림장 본문
+  20240301_홍길동_알림장_<알림장id>.jpg           알림장 본문 이미지
+  20240301_홍길동_알림장_<알림장id>_<사진id>.jpg  첨부 사진
+```
+
+- 날짜는 한국 시간 기준이다.
+- 0.0.5까지의 위치(`키즈노트 <아이>/알림장/<YYYY-MM>/`, UTC 날짜)에 받은 파일이 있으면 다시 받지 않고 새 위치로 옮긴다. 빈 예전 폴더는 지운다.
+
+### 설정 파일
+
+`--config` 경로(기본 `~/.knbackup/config.toml`). 로그인 정보(`[default]`)는 프로그램이 저장하고, 나머지는 직접 적는다. 파일 형식이 틀리면 실행하지 않는다.
+
+```toml
+[output]
+path = "/data/photo"                       # 저장 경로 (-o가 있으면 -o)
+dir = "키즈노트 {child}/{type}/{yyyy}/{mm}"  # 폴더 구조 (기본값)
+
+# 아이별 저장 경로. 키는 키즈노트의 아이 이름
+[children."홍길동"]
+path = "/data/photo/홍길동"
+
+# 반 이름 바꾸기 (키즈노트 반 이름 → 쓸 이름)
+[class_alias]
+"(해바라기반)" = "해바라기반"
+
+# 반 → 원. 졸업, 퇴소한 원은 API가 원 이름을 주지 않아서 직접 적는다
+[class_center]
+"해바라기반" = "새싹어린이집"
+```
+
+- 저장 경로 우선순위: `[children.<아이>].path` > `-o` > `[output].path` > `./output`
+- `dir`에 쓸 수 있는 값: `{child}` `{type}` `{center}` `{class}` `{yyyy}` `{mm}` `{dd}`. 값이 비면 그 단계는 빠진다.
+- 반 이름, 원 이름은 태그, 설명, 폴더에 같이 쓰인다. 이미 받은 사진에 반영하려면 `--retag`.
 
 ## 릴리스 파일
 
@@ -78,9 +116,7 @@ knbackup login -r refresh_token
 ### Download
 
 - login 옵션을 사용하지 않는 경우 --config 의 로그인 정보를 사용합니다.
-- 다운로드 받은 파일은 --output 경로에 생섭됩니다.
-  - 기본값은 ./output 입니다.
-  - ex) /[2023] 키즈노트어린이집 홍길동/[2023-01] 키즈노트어린이집/키즈노트어린이집_알림장_20230101_홍길동_xxx.jpg
+- 저장 위치는 위의 "저장 위치", "설정 파일"을 본다.
 
 login 되어 있는 경우 (로그인 매개변수 생략 가능)
 ```
