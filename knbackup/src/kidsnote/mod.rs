@@ -20,12 +20,6 @@ pub struct KnBackupConfig {
     /// 아이별 설정. 키는 키즈노트의 아이 이름
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub children: BTreeMap<String, ChildConfig>,
-    /// 키즈노트 반 이름 → 쓸 반 이름
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub class_alias: BTreeMap<String, String>,
-    /// 반 이름 → 원 이름. API가 원 정보를 주지 않을 때 쓴다
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub class_center: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -114,18 +108,6 @@ impl KnBackupConfig {
             }
         }
     }
-
-    pub fn class_name(&self, raw: &str) -> String {
-        let raw = raw.trim();
-        self.class_alias
-            .get(raw)
-            .cloned()
-            .unwrap_or_else(|| raw.to_string())
-    }
-
-    pub fn center_of_class(&self, class_name: &str) -> Option<String> {
-        self.class_center.get(class_name).cloned()
-    }
 }
 
 #[cfg(test)]
@@ -145,22 +127,13 @@ dir = "{child}/{yyyy}/{mm}"
 
 [children."홍길동"]
 path = "/data/photo/홍길동"
-
-[class_alias]
-"(해바라기반)" = "해바라기반"
-
-[class_center]
-"해바라기반" = "새싹어린이집"
 "#;
         let config: KnBackupConfig = toml::from_str(src).unwrap();
         assert_eq!(config.output.path.as_deref(), Some("/data/photo"));
         assert_eq!(config.children["홍길동"].path.as_deref(), Some("/data/photo/홍길동"));
-        assert_eq!(config.class_name(" (해바라기반) "), "해바라기반");
-        assert_eq!(config.class_name("달님반"), "달님반");
-        assert_eq!(config.center_of_class("해바라기반").as_deref(), Some("새싹어린이집"));
 
         let again: KnBackupConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
-        assert_eq!(again.class_center, config.class_center);
+        assert_eq!(again.output.dir, config.output.dir);
         assert_eq!(again.children["홍길동"].path, config.children["홍길동"].path);
     }
 

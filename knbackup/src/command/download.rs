@@ -370,11 +370,9 @@ impl DownloadCommand {
                                 log::warn!(target: "report", "[Child][{}][report] report without id skipped.", child_name);
                                 continue;
                             }
-                            let class_name = self.config.class_name(&report.class_name.clone().unwrap_or_default());
                             let center_name = report.center
                                 .and_then(|f| center_map.get(&f).cloned())
-                                .filter(|c| !c.trim().is_empty())
-                                .or_else(|| self.config.center_of_class(&class_name));
+                                .filter(|c| !c.trim().is_empty());
 
                             download_sources.push(DownloadSource {
                                 source_type: String::from("알림장"),
@@ -384,7 +382,7 @@ impl DownloadCommand {
                                 author_name: report.author_name,
                                 center_name: center_name,
                                 class_id: report.cls,
-                                class_name,
+                                class_name: report.class_name.clone().unwrap_or_default(),
                                 child_id,
                                 child_name: child_name.clone(),
                                 attached_images: report.attached_images,
