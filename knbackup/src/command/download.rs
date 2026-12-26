@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use filetime::FileTime;
 use kidsnote_sdk::{
@@ -12,7 +12,8 @@ use std::{
     collections::HashMap, path::{Path, PathBuf}, time::Duration
 };
 
-use crate::kidsnote::{KidsnoteConfigProfile, KnBackupConfig};
+use crate::kidsnote::{expand_home, KidsnoteConfigProfile, KnBackupConfig, DEFAULT_OUTPUT_DIR, DEFAULT_OUTPUT_PATH};
+use crate::layout::{self, PathVars};
 
 #[derive(Parser, Debug, Clone)]
 pub struct DownloadArgs {
@@ -63,13 +64,9 @@ pub struct DownloadArgs {
     #[arg(long, alias = "de", value_name = "End Date")]
     pub date_end: Option<String>,
 
-    #[arg(
-        short = 'o',
-        long = "output-path",
-        value_name = "Output Path",
-        default_value = "./output"
-    )]
-    pub output_dir: String,
+    /// 저장 경로. 설정 파일의 아이별 path가 있으면 그쪽이 우선 (기본 ./output)
+    #[arg(short = 'o', long = "output-path", value_name = "Output Path")]
+    pub output_dir: Option<String>,
 
     #[arg(short = 't', long = "test")]
     pub test: bool,
@@ -89,7 +86,7 @@ impl DownloadArgs {
             config_path: "~/.knbackup/config.toml".to_string(),
             date_start: None,
             date_end: None,
-            output_dir: "./output".to_string(),
+            output_dir: None,
             test: false,
             retag: false,
         }
@@ -128,8 +125,7 @@ pub struct DownloadSource {
 
 impl DownloadSource {
     fn xmp_tags(&self) -> XmpTags {
-        let kst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
-        let local_date = self.report_date.with_timezone(&kst);
+        let local_date = layout::kst(&self.report_date);
         let mut keywords = vec![
             String::from("키즈노트"),
             self.source_type.clone(),
@@ -167,7 +163,13 @@ impl DownloadCommand {
     pub async fn run(args: &DownloadArgs) {
         let mut args = args.clone();
         let config_path = args.config_path.clone();
-        let config = KnBackupConfig::from_file(&config_path);
+        let config = match KnBackupConfig::from_file(&config_path) {
+            Ok(config) => config,
+            Err(err) => {
+                log::error!(target:"config", "{}", err);
+                return;
+            }
+        };
         if let Some(profile) = &config.default {
             args.update_profile(profile);
         }
@@ -184,6 +186,26 @@ impl DownloadCommand {
             kidsnote_sdk,
         };
         inst.next().await;
+    }
+
+    fn global_base(&self) -> PathBuf {
+        let path = self.args.output_dir.clone()
+            .or_else(|| self.config.output.path.clone())
+            .unwrap_or_else(|| DEFAULT_OUTPUT_PATH.to_string());
+        expand_home(&path)
+    }
+
+    fn child_base(&self, child_name: &str) -> PathBuf {
+        match self.config.children.get(child_name).and_then(|c| c.path.clone()) {
+            Some(path) => expand_home(&path),
+            None => self.global_base(),
+        }
+    }
+
+    fn dir_template(&self) -> String {
+        self.config.output.dir.clone()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_OUTPUT_DIR.to_string())
     }
 
     ///
@@ -350,7 +372,7 @@ impl DownloadCommand {
                             }
                             let center_name = report.center
                                 .and_then(|f| center_map.get(&f).cloned())
-                                .or(Some(String::from("")));
+                                .filter(|c| !c.trim().is_empty());
 
                             download_sources.push(DownloadSource {
                                 source_type: String::from("알림장"),
@@ -402,37 +424,63 @@ impl DownloadCommand {
             let tags = source.xmp_tags();
 
             // 알림장 텍스트 변환해서 저장
+            let local_date = layout::kst(&source.report_date);
             let title = format!(
                 "제목 : {} {}",
-                Utc.from_utc_datetime(&source.report_date.naive_utc()).format("%Y년 %-m월 %-e일"),
+                local_date.format("%Y년 %-m월 %-e일"),
                 source.source_type
             );
 
-            let mut output_base_path = PathBuf::from(&self.args.output_dir);
-            output_base_path.push(format!(
-                "키즈노트 {}",
-                source.child_name
+            let child_base = self.child_base(&source.child_name);
+            let center = source.center_name.clone().unwrap_or_default();
+            let output_base_path = child_base.join(layout::render_dir(
+                &self.dir_template(),
+                &PathVars {
+                    child: &source.child_name,
+                    kind: &source.source_type,
+                    center: &center,
+                    class: &source.class_name,
+                    date: local_date,
+                },
             ));
-            output_base_path.push("알림장");
-            output_base_path.push(source.report_date.format("%Y-%m").to_string());
+            let stem = layout::file_stem(&local_date, &source.child_name, &source.source_type, source.source_id);
 
-            let mut text_file = output_base_path.clone();
-            text_file.push(format!(
-                "{}_{}_{}_{}.txt",
-                source.report_date.format("%Y%m%d"),
-                source.child_name,
-                source.source_type,
-                source.source_id
-            ));
+            // 예전 위치(0.0.5까지)에 있던 파일은 새 위치로 옮겨서 다시 받지 않는다
+            let mut legacy_bases = vec![child_base.clone()];
+            let global_base = self.global_base();
+            if global_base != child_base {
+                legacy_bases.push(global_base);
+            }
+            let legacy_dirs: Vec<(PathBuf, PathBuf)> = legacy_bases
+                .iter()
+                .map(|b| (b.clone(), layout::legacy_dir(b, &source.child_name, &source.source_type, &source.report_date)))
+                .collect();
+            let legacy_stem = layout::legacy_stem(&source.report_date, &source.child_name, &source.source_type, source.source_id);
+            let mut moved = 0;
+            let test = self.args.test;
+            let mut adopt = |target: &Path, suffix: &str| {
+                if test {
+                    return;
+                }
+                let candidates: Vec<PathBuf> = legacy_dirs
+                    .iter()
+                    .map(|(_, d)| d.join(format!("{}{}", legacy_stem, suffix)))
+                    .collect();
+                if let Some(old) = layout::adopt_legacy(target, &candidates) {
+                    moved += 1;
+                    log::info!(target: "report", "moved. {} -> {}", old.display(), target.display());
+                }
+            };
 
-            let mut image_file = output_base_path.clone();
-            image_file.push(format!(
-                "{}_{}_{}_{}.jpg",
-                source.report_date.format("%Y%m%d"),
-                source.child_name,
-                source.source_type,
-                source.source_id
-            ));
+            let text_file = output_base_path.join(format!("{}.txt", stem));
+            let image_file = output_base_path.join(format!("{}.jpg", stem));
+            adopt(&text_file, ".txt");
+            adopt(&image_file, ".jpg");
+            if !self.args.test {
+                if let Err(err) = std::fs::create_dir_all(&output_base_path) {
+                    log::error!(target: "report", "dir create fail. path={} {}", output_base_path.display(), err);
+                }
+            }
 
             if let Some(contents) = source.report_content {
                 if !contents.trim().is_empty() {
@@ -494,17 +542,8 @@ impl DownloadCommand {
                     .extension()
                     .and_then(|e| e.to_str())
                     .unwrap_or("png");
-                let mut output_file = output_base_path.clone();
-                output_file.push(format!(
-                    "{}_{}_{}_{}_{}.{}",
-                    source.report_date.format("%Y%m%d"),
-                    source.child_name,
-                    source.source_type,
-                    source.source_id,
-                    image.id,
-                    extension
-                ));
-                //let path = format!("{}/{}/{}/report_{}_{}_{}_{}.{}", self.args.output_dir, source.child_name, source.report_date.format("%Y-%m-%d"), source.center_name, source.report_id, source.report_date.format("%Y%m%d"), image.id, extension);
+                let output_file = output_base_path.join(format!("{}_{}.{}", stem, image.id, extension));
+                adopt(&output_file, &format!("_{}.{}", image.id, extension));
                 if let Some(output_file) = output_file.to_str() {
                     if !self.args.test {
                         match self
@@ -542,6 +581,12 @@ impl DownloadCommand {
                         log::error!(target: "report", "Download error. path={}", output_file);
                     }
                     tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+
+            if moved > 0 {
+                for (base, dir) in &legacy_dirs {
+                    layout::remove_empty_dirs(dir, base);
                 }
             }
 
