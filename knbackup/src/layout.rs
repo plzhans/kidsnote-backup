@@ -165,8 +165,12 @@ impl FileIndex {
             .filter_map(|n| self.files.get(n))
             .flatten()
             .filter(|p| p.as_path() != target && p.is_file())
-            .cloned()
-            .collect()
+            .fold(Vec::new(), |mut found: Vec<PathBuf>, p| {
+                if !found.contains(p) {
+                    found.push(p.clone());
+                }
+                found
+            })
     }
 
     pub fn base_of(&self, path: &Path) -> Option<&Path> {
@@ -270,6 +274,8 @@ mod tests {
         let target = dir.join("키즈노트 홍길동/알림장/2024/03/a.jpg");
         let found = index.find(&["a.jpg".to_string(), "none.jpg".to_string()], &target);
         assert_eq!(found, vec![old.clone()]);
+        // 새 이름과 예전 이름이 같으면 한 번만 나온다
+        assert_eq!(index.find(&["a.jpg".to_string(), "a.jpg".to_string()], &target), vec![old.clone()]);
         assert_eq!(index.base_of(&old), Some(dir.as_path()));
 
         move_file(&found[0], &target).unwrap();
