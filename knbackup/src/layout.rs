@@ -10,8 +10,20 @@ pub fn kst(date: &DateTime<Utc>) -> DateTime<FixedOffset> {
     date.with_timezone(&FixedOffset::east_opt(9 * 3600).unwrap())
 }
 
+/// 저장 경로 바로 아래 첫 폴더(폴더 구조의 첫 단계)를 어떻게 만들지
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RootDir<'a> {
+    /// 폴더 구조대로 (기본 `키즈노트 {child}`)
+    Template,
+    /// 이 이름으로 만든다. `{child}` 등 폴더 구조와 같은 변수를 쓸 수 있다
+    Name(&'a str),
+    /// 만들지 않는다
+    Omit,
+}
+
 pub struct PathVars<'a> {
     pub child: &'a str,
+    pub root_dir: RootDir<'a>,
     pub kind: &'a str,
     pub center: &'a str,
     pub class: &'a str,
@@ -28,7 +40,16 @@ pub fn render_dir(template: &str, vars: &PathVars) -> PathBuf {
     let mm = vars.date.format("%m").to_string();
     let dd = vars.date.format("%d").to_string();
     let mut path = PathBuf::new();
-    for part in template.split(['/', '\\']) {
+    for (i, part) in template.split(['/', '\\']).enumerate() {
+        let part = if i == 0 {
+            match vars.root_dir {
+                RootDir::Template => part.to_string(),
+                RootDir::Name(name) => clean(name),  // 변수는 아래에서 채운다
+                RootDir::Omit => continue,
+            }
+        } else {
+            part.to_string()
+        };
         let part = part
             .replace("{child}", &clean(vars.child))
             .replace("{type}", &clean(vars.kind))
@@ -47,6 +68,21 @@ pub fn render_dir(template: &str, vars: &PathVars) -> PathBuf {
 }
 
 const PLACEHOLDERS: [&str; 7] = ["{child}", "{type}", "{center}", "{class}", "{yyyy}", "{mm}", "{dd}"];
+
+/// --root-dir 검사: 비었거나 모르는 변수가 있으면 에러
+pub fn check_root_dir(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("--root-dir is empty. use --no-root-dir".to_string());
+    }
+    let mut rest = name.to_string();
+    for p in PLACEHOLDERS {
+        rest = rest.replace(p, "");
+    }
+    if rest.contains(['{', '}']) {
+        return Err(format!("--root-dir has unknown placeholder. value={}", name));
+    }
+    Ok(())
+}
 
 /// 폴더 템플릿 검사: 비었거나, 절대 경로거나, `..`나 모르는 값이 있으면 에러
 pub fn check_template(template: &str) -> Result<(), String> {
@@ -204,11 +240,35 @@ mod tests {
     use chrono::TimeZone;
 
     #[test]
+    fn root_dir_check() {
+        assert!(check_root_dir("키즈노트 {child}").is_ok());
+        assert!(check_root_dir("키즈노트").is_ok());
+        assert!(check_root_dir(" ").is_err());
+        assert!(check_root_dir("키즈노트 {name}").is_err());
+    }
+
+    #[test]
+    fn render_root_dir_options() {
+        let date = kst(&Utc.with_ymd_and_hms(2026, 12, 24, 3, 0, 0).unwrap());
+        let t = crate::kidsnote::DEFAULT_OUTPUT_DIR;
+        let v = |root_dir| PathVars { child: "홍길동", root_dir, kind: "알림장", center: "", class: "", date };
+        assert_eq!(render_dir(t, &v(RootDir::Template)), PathBuf::from("키즈노트 홍길동/2026/12/알림장"));
+        assert_eq!(render_dir(t, &v(RootDir::Name("키즈노트"))), PathBuf::from("키즈노트/2026/12/알림장"));
+        assert_eq!(render_dir(t, &v(RootDir::Name("a/b"))), PathBuf::from("a_b/2026/12/알림장"));
+        assert_eq!(render_dir(t, &v(RootDir::Name("키즈노트 {child}"))), PathBuf::from("키즈노트 홍길동/2026/12/알림장"));
+        assert_eq!(render_dir(t, &v(RootDir::Name("{child} 키즈노트"))), PathBuf::from("홍길동 키즈노트/2026/12/알림장"));
+        assert_eq!(render_dir(t, &v(RootDir::Omit)), PathBuf::from("2026/12/알림장"));
+        // 첫 단계에 적용된다
+        assert_eq!(render_dir("사진/{yyyy}/{type}", &v(RootDir::Omit)), PathBuf::from("2026/알림장"));
+        assert_eq!(render_dir("사진/{yyyy}/{type}", &v(RootDir::Name("{child}"))), PathBuf::from("홍길동/2026/알림장"));
+    }
+
+    #[test]
     fn render_uses_kst() {
         // UTC 2024-02-29 20:00 = KST 2024-03-01 05:00
         let date = Utc.with_ymd_and_hms(2024, 2, 29, 20, 0, 0).unwrap();
         let local = kst(&date);
-        let v = PathVars { child: "홍길동", kind: "알림장", center: "", class: "해바라기반", date: local };
+        let v = PathVars { child: "홍길동", root_dir: RootDir::Template, kind: "알림장", center: "", class: "해바라기반", date: local };
         assert_eq!(
             render_dir("키즈노트 {child}/{type}/{yyyy}/{mm}", &v),
             PathBuf::from("키즈노트 홍길동/알림장/2024/03")
@@ -220,7 +280,7 @@ mod tests {
     #[test]
     fn render_drops_empty_and_unsafe_parts() {
         let date = kst(&Utc.with_ymd_and_hms(2024, 5, 1, 3, 0, 0).unwrap());
-        let v = PathVars { child: "홍/길동", kind: "알림장", center: "", class: "..", date };
+        let v = PathVars { child: "홍/길동", root_dir: RootDir::Template, kind: "알림장", center: "", class: "..", date };
         assert_eq!(
             render_dir("{center}/../{class}/{child}/{yyyy}-{mm}-{dd}", &v),
             PathBuf::from("홍_길동/2024-05-01")

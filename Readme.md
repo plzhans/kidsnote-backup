@@ -43,6 +43,9 @@ Options:
   -t, --test                           
       --retag                          이미 받은 사진에도 태그(XMP 키워드, 설명)를 다시 넣는다. 기존 사진 정리용
       --migrate                        폴더 규칙이 바뀐 뒤 기존 파일을 새 위치로 옮긴다 (저장 경로 전체를 훑는다)
+      --child <Child Name>             이 이름의 아이만 받는다 (키즈노트에 등록된 이름). 없으면 모든 아이
+      --root-dir <Dir Name>            저장 경로 바로 아래 첫 폴더 이름. {child}(아이 이름) 등 변수를 쓸 수 있다 (기본 "키즈노트 {child}")
+      --no-root-dir                    첫 폴더를 만들지 않고 저장 경로 바로 아래에 연도 폴더부터 만든다
   -h, --help                           Print help
 ```
 
@@ -73,6 +76,24 @@ Options:
   - 새 위치에 이미 있으면 건너뛴다. 같은 이름이 여러 곳에 있으면 하나를 옮기고 경고를 남긴다.
   - 옮긴 뒤 빈 폴더는 지운다. `@eaDir`, `#recycle`, 숨김 폴더는 보지 않는다.
 - `--migrate` 없이 규칙을 바꾸면 기존 파일을 못 찾고 새 위치에 다시 받는다.
+
+### 아이별로 따로 받기
+
+아이마다 다른 경로에 받으려면 `--child`로 아이를 골라 따로 실행한다. 이름이 맞는 아이가 없으면 등록된 이름을 보여 주고 종료한다 (코드 2).
+
+```
+knbackup download --child 홍길동 -o /photo/홍길동
+knbackup download --child 홍길순 -o /photo/홍길순
+```
+
+저장 경로 바로 아래 첫 폴더(기본 `키즈노트 {child}`)는 `--root-dir`로 이름을 바꾸거나 `--no-root-dir`로 만들지 않을 수 있다. 폴더 구조(`dir`)의 첫 단계에 적용된다. `--root-dir`에는 폴더 구조와 같은 변수(`{child}` 등)를 쓸 수 있다. 파일 이름에는 아이 이름이 항상 들어간다.
+
+```
+knbackup download --child 홍길동 -o /photo/홍길동                           → /photo/홍길동/키즈노트 홍길동/2026/12/알림장/
+knbackup download --child 홍길동 -o /photo/홍길동 --root-dir 키즈노트        → /photo/홍길동/키즈노트/2026/12/알림장/
+knbackup download --child 홍길동 -o /photo/홍길동 --root-dir "{child} 사진"  → /photo/홍길동/홍길동 사진/2026/12/알림장/
+knbackup download --child 홍길동 -o /photo/홍길동 --no-root-dir             → /photo/홍길동/2026/12/알림장/
+```
 
 ### 설정 파일
 
