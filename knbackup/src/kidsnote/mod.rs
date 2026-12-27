@@ -8,7 +8,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_OUTPUT_PATH: &str = "./output";
-pub const DEFAULT_OUTPUT_DIR: &str = "키즈노트 {child}/{type}/{yyyy}/{mm}";
+pub const DEFAULT_OUTPUT_DIR: &str = "키즈노트 {child}/{yyyy}/{mm}/{type}";
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
