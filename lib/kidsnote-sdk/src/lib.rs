@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod center;
 pub mod child;
 pub mod common;
 pub mod options;
@@ -7,6 +8,7 @@ pub mod tool;
 pub mod user;
 
 use auth::KidsnoteAuthSdk;
+use center::KidsnoteCenterSdk;
 use child::KidsnoteChildSdk;
 use options::KidsnoteOptions;
 use resource::KidsnoteResourceSdk;
@@ -19,6 +21,7 @@ pub struct KidsnoteSdk {
     resource: KidsnoteResourceSdk,
     user: KidsnoteUserSdk,
     child: KidsnoteChildSdk,
+    center: KidsnoteCenterSdk,
 }
 
 impl KidsnoteSdk {
@@ -28,12 +31,14 @@ impl KidsnoteSdk {
         let resource = KidsnoteResourceSdk::new(Arc::clone(&config_arc));
         let user: KidsnoteUserSdk = KidsnoteUserSdk::new(Arc::clone(&config_arc));
         let child = KidsnoteChildSdk::new(Arc::clone(&config_arc));
+        let center = KidsnoteCenterSdk::new(Arc::clone(&config_arc));
         KidsnoteSdk {
             options: config_arc,
             auth,
             resource,
             user,
             child,
+            center,
         }
     }
 
@@ -68,6 +73,11 @@ impl KidsnoteSdk {
     /// child sdk
     pub fn child(&mut self) -> &mut KidsnoteChildSdk {
         &mut self.child
+    }
+
+    /// center sdk
+    pub fn center(&mut self) -> &mut KidsnoteCenterSdk {
+        &mut self.center
     }
 
     /// user sdk

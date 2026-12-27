@@ -42,6 +42,24 @@ pub mod serde_util {
             .collect())
     }
 
+    /// 객체 하나. null이거나 형식이 맞지 않으면 None (경고만 남긴다)
+    pub fn opt_lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: DeserializeOwned,
+    {
+        match Option::<serde_json::Value>::deserialize(d)? {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(v) => match serde_json::from_value::<T>(v) {
+                Ok(item) => Ok(Some(item)),
+                Err(err) => {
+                    log::warn!("invalid item skipped. {}", err);
+                    Ok(None)
+                }
+            },
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -60,6 +78,21 @@ pub mod serde_util {
         struct List {
             #[serde(deserialize_with = "vec_skip_invalid")]
             items: Vec<Item>,
+        }
+
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct One {
+            #[serde(deserialize_with = "opt_lenient")]
+            item: Option<Item>,
+        }
+
+        #[test]
+        fn opt_lenient_null_and_invalid() {
+            assert_eq!(serde_json::from_str::<One>(r#"{"item":{"id":1}}"#).unwrap().item, Some(Item { id: 1, name: "".into() }));
+            assert_eq!(serde_json::from_str::<One>(r#"{"item":null}"#).unwrap().item, None);
+            assert_eq!(serde_json::from_str::<One>(r#"{"item":"x"}"#).unwrap().item, None);
+            assert_eq!(serde_json::from_str::<One>(r#"{}"#).unwrap().item, None);
         }
 
         #[test]
