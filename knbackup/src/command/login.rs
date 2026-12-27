@@ -72,7 +72,13 @@ impl LoginCommand {
         let mut args = args.clone();
         //let config_path = args.config_path.clone().unwrap_or(String::from("~/.knbackup/config.toml"));
         let config_path = args.config_path.clone();
-        let config = KnBackupConfig::from_file(&config_path);
+        let config = match KnBackupConfig::from_file(&config_path) {
+            Ok(config) => config,
+            Err(err) => {
+                log::error!(target:"config", "{}", err);
+                return;
+            }
+        };
         if let Some(profile) = &config.default {
             args.update_profile(profile);
         }
