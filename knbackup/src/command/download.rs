@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use filetime::FileTime;
 use kidsnote_sdk::{
@@ -12,7 +12,8 @@ use std::{
     collections::HashMap, path::{Path, PathBuf}, time::Duration
 };
 
-use crate::kidsnote::{KidsnoteConfigProfile, KnBackupConfig};
+use crate::kidsnote::{expand_home, KidsnoteConfigProfile, KnBackupConfig, DEFAULT_OUTPUT_DIR, DEFAULT_OUTPUT_PATH};
+use crate::layout::{self, PathVars};
 
 #[derive(Parser, Debug, Clone)]
 pub struct DownloadArgs {
@@ -63,13 +64,9 @@ pub struct DownloadArgs {
     #[arg(long, alias = "de", value_name = "End Date")]
     pub date_end: Option<String>,
 
-    #[arg(
-        short = 'o',
-        long = "output-path",
-        value_name = "Output Path",
-        default_value = "./output"
-    )]
-    pub output_dir: String,
+    /// 저장 경로. 설정 파일의 아이별 path가 있으면 그쪽이 우선 (기본 ./output)
+    #[arg(short = 'o', long = "output-path", value_name = "Output Path")]
+    pub output_dir: Option<String>,
 
     #[arg(short = 't', long = "test")]
     pub test: bool,
@@ -77,6 +74,10 @@ pub struct DownloadArgs {
     /// 이미 받은 사진에도 태그를 넣는다
     #[arg(long = "retag")]
     pub retag: bool,
+
+    /// 폴더 규칙이 바뀐 뒤 기존 파일을 새 위치로 옮긴다 (저장 경로 전체를 훑는다)
+    #[arg(long = "migrate")]
+    pub migrate: bool,
 }
 
 impl DownloadArgs {
@@ -89,9 +90,10 @@ impl DownloadArgs {
             config_path: "~/.knbackup/config.toml".to_string(),
             date_start: None,
             date_end: None,
-            output_dir: "./output".to_string(),
+            output_dir: None,
             test: false,
             retag: false,
+            migrate: false,
         }
     }
 
@@ -112,6 +114,21 @@ impl Default for DownloadArgs {
     }
 }
 
+/// 태그 값 정리: 특수문자 제거, 제외 단어 제거
+const TAG_EXCLUDE_WORDS: [&str; 2] = ["선생님", "교사"];
+
+fn normalize_tag(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .filter(|word| !TAG_EXCLUDE_WORDS.contains(word))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub struct DownloadSource {
     pub source_type: String,
     pub source_id: u64,
@@ -128,8 +145,7 @@ pub struct DownloadSource {
 
 impl DownloadSource {
     fn xmp_tags(&self) -> XmpTags {
-        let kst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
-        let local_date = self.report_date.with_timezone(&kst);
+        let local_date = layout::kst(&self.report_date);
         let mut keywords = vec![
             String::from("키즈노트"),
             self.source_type.clone(),
@@ -140,6 +156,7 @@ impl DownloadSource {
             keywords.push(center_name.clone());
         }
         keywords.push(format!("{}년", local_date.format("%Y")));
+        let keywords = keywords.iter().map(|k| normalize_tag(k)).collect();
         XmpTags {
             keywords,
             // 작성자(교사 이름)는 개인정보라 넣지 않음
@@ -161,13 +178,20 @@ pub struct DownloadCommand {
     args: DownloadArgs,
     config: KnBackupConfig,
     kidsnote_sdk: KidsnoteSdk,
+    index: Option<layout::FileIndex>,
 }
 
 impl DownloadCommand {
     pub async fn run(args: &DownloadArgs) {
         let mut args = args.clone();
         let config_path = args.config_path.clone();
-        let config = KnBackupConfig::from_file(&config_path);
+        let config = match KnBackupConfig::from_file(&config_path) {
+            Ok(config) => config,
+            Err(err) => {
+                log::error!(target:"config", "{}", err);
+                return;
+            }
+        };
         if let Some(profile) = &config.default {
             args.update_profile(profile);
         }
@@ -182,8 +206,58 @@ impl DownloadCommand {
             args,
             config,
             kidsnote_sdk,
+            index: None,
         };
+        let errors = inst.check_output();
+        if !errors.is_empty() {
+            for err in errors {
+                log::error!(target:"config", "{}", err);
+            }
+            log::error!(target:"config", "output config check failed. path={}", config_path);
+            std::process::exit(2);
+        }
         inst.next().await;
+    }
+
+    /// 받기 전에 저장 경로와 폴더 템플릿을 검사한다
+    fn check_output(&self) -> Vec<String> {
+        let write_test = !self.args.test;
+        let mut errors = Vec::new();
+        if let Err(err) = layout::check_template(&self.dir_template()) {
+            errors.push(err);
+        }
+        let global_name = if self.args.output_dir.is_some() { "-o" } else { "output.path" };
+        if let Err(err) = layout::check_output_dir(global_name, &self.global_base(), write_test) {
+            errors.push(err);
+        }
+        for (name, child) in &self.config.children {
+            if let Some(path) = &child.path {
+                let key = format!("children.\"{}\".path", name);
+                if let Err(err) = layout::check_output_dir(&key, &expand_home(path), write_test) {
+                    errors.push(err);
+                }
+            }
+        }
+        errors
+    }
+
+    fn global_base(&self) -> PathBuf {
+        let path = self.args.output_dir.clone()
+            .or_else(|| self.config.output.path.clone())
+            .unwrap_or_else(|| DEFAULT_OUTPUT_PATH.to_string());
+        expand_home(&path)
+    }
+
+    fn child_base(&self, child_name: &str) -> PathBuf {
+        match self.config.children.get(child_name).and_then(|c| c.path.clone()) {
+            Some(path) => expand_home(&path),
+            None => self.global_base(),
+        }
+    }
+
+    fn dir_template(&self) -> String {
+        self.config.output.dir.clone()
+            .unwrap_or_else(|| DEFAULT_OUTPUT_DIR.to_string())
     }
 
     ///
@@ -234,6 +308,29 @@ impl DownloadCommand {
                 self.config
                     .set_default(me.user.username, auth_result.refresh_token.clone());
                 self.config.save(self.args.config_path.clone());
+
+                for name in self.config.children.keys() {
+                    if !me.children.iter().any(|c| &c.name == name) {
+                        log::warn!(target:"config", "children.\"{}\" does not match any child in kidsnote.", name);
+                    }
+                }
+
+                if self.args.migrate {
+                    let mut bases = vec![self.global_base()];
+                    for child in self.config.children.values() {
+                        if let Some(path) = &child.path {
+                            let path = expand_home(path);
+                            if !bases.contains(&path) {
+                                bases.push(path);
+                            }
+                        }
+                    }
+                    bases.retain(|b| b.is_dir());
+                    log::info!(target: "migrate", "scan start. bases={:?}", bases);
+                    let index = layout::FileIndex::scan(&bases);
+                    log::info!(target: "migrate", "scan end. files={}", index.len());
+                    self.index = Some(index);
+                }
 
                 for child in me.children {
                     if child.id == 0 {
@@ -350,7 +447,7 @@ impl DownloadCommand {
                             }
                             let center_name = report.center
                                 .and_then(|f| center_map.get(&f).cloned())
-                                .or(Some(String::from("")));
+                                .filter(|c| !c.trim().is_empty());
 
                             download_sources.push(DownloadSource {
                                 source_type: String::from("알림장"),
@@ -360,7 +457,7 @@ impl DownloadCommand {
                                 author_name: report.author_name,
                                 center_name: center_name,
                                 class_id: report.cls,
-                                class_name: report.class_name.clone().unwrap_or_default(),
+                                class_name: normalize_tag(&report.class_name.clone().unwrap_or_default()),
                                 child_id,
                                 child_name: child_name.clone(),
                                 attached_images: report.attached_images,
@@ -402,37 +499,62 @@ impl DownloadCommand {
             let tags = source.xmp_tags();
 
             // 알림장 텍스트 변환해서 저장
+            let local_date = layout::kst(&source.report_date);
             let title = format!(
                 "제목 : {} {}",
-                Utc.from_utc_datetime(&source.report_date.naive_utc()).format("%Y년 %-m월 %-e일"),
+                local_date.format("%Y년 %-m월 %-e일"),
                 source.source_type
             );
 
-            let mut output_base_path = PathBuf::from(&self.args.output_dir);
-            output_base_path.push(format!(
-                "키즈노트 {}",
-                source.child_name
+            let child_base = self.child_base(&source.child_name);
+            let center = source.center_name.clone().unwrap_or_default();
+            let output_base_path = child_base.join(layout::render_dir(
+                &self.dir_template(),
+                &PathVars {
+                    child: &source.child_name,
+                    kind: &source.source_type,
+                    center: &center,
+                    class: &source.class_name,
+                    date: local_date,
+                },
             ));
-            output_base_path.push("알림장");
-            output_base_path.push(source.report_date.format("%Y-%m").to_string());
+            let stem = layout::file_stem(&local_date, &source.child_name, &source.source_type, source.source_id);
 
-            let mut text_file = output_base_path.clone();
-            text_file.push(format!(
-                "{}_{}_{}_{}.txt",
-                source.report_date.format("%Y%m%d"),
-                source.child_name,
-                source.source_type,
-                source.source_id
-            ));
+            // --migrate: 새 위치에 없으면 다른 곳에 있는 같은 이름(예전 UTC 이름 포함)을 옮겨 온다
+            let legacy_stem = layout::legacy_stem(&source.report_date, &source.child_name, &source.source_type, source.source_id);
+            let index = if self.args.test { None } else { self.index.as_ref() };
+            let mut moved_from: Vec<PathBuf> = Vec::new();
+            let mut adopt = |target: &Path, suffix: &str| {
+                let Some(index) = index else { return };
+                if target.exists() {
+                    return;
+                }
+                let names = [format!("{}{}", stem, suffix), format!("{}{}", legacy_stem, suffix)];
+                let found = index.find(&names, target);
+                let Some(from) = found.first() else { return };
+                if found.len() > 1 {
+                    log::warn!(target: "migrate", "duplicate files. {:?}", found);
+                }
+                match layout::move_file(from, target) {
+                    Ok(()) => {
+                        log::info!(target: "migrate", "moved. {} -> {}", from.display(), target.display());
+                        if let Some(parent) = from.parent() {
+                            moved_from.push(parent.to_path_buf());
+                        }
+                    }
+                    Err(err) => log::warn!(target: "migrate", "{}", err),
+                }
+            };
 
-            let mut image_file = output_base_path.clone();
-            image_file.push(format!(
-                "{}_{}_{}_{}.jpg",
-                source.report_date.format("%Y%m%d"),
-                source.child_name,
-                source.source_type,
-                source.source_id
-            ));
+            let text_file = output_base_path.join(format!("{}.txt", stem));
+            let image_file = output_base_path.join(format!("{}.jpg", stem));
+            adopt(&text_file, ".txt");
+            adopt(&image_file, ".jpg");
+            if !self.args.test {
+                if let Err(err) = std::fs::create_dir_all(&output_base_path) {
+                    log::error!(target: "report", "dir create fail. path={} {}", output_base_path.display(), err);
+                }
+            }
 
             if let Some(contents) = source.report_content {
                 if !contents.trim().is_empty() {
@@ -494,17 +616,8 @@ impl DownloadCommand {
                     .extension()
                     .and_then(|e| e.to_str())
                     .unwrap_or("png");
-                let mut output_file = output_base_path.clone();
-                output_file.push(format!(
-                    "{}_{}_{}_{}_{}.{}",
-                    source.report_date.format("%Y%m%d"),
-                    source.child_name,
-                    source.source_type,
-                    source.source_id,
-                    image.id,
-                    extension
-                ));
-                //let path = format!("{}/{}/{}/report_{}_{}_{}_{}.{}", self.args.output_dir, source.child_name, source.report_date.format("%Y-%m-%d"), source.center_name, source.report_id, source.report_date.format("%Y%m%d"), image.id, extension);
+                let output_file = output_base_path.join(format!("{}_{}.{}", stem, image.id, extension));
+                adopt(&output_file, &format!("_{}.{}", image.id, extension));
                 if let Some(output_file) = output_file.to_str() {
                     if !self.args.test {
                         match self
@@ -545,10 +658,37 @@ impl DownloadCommand {
                 }
             }
 
+            if let Some(index) = index {
+                moved_from.sort();
+                moved_from.dedup();
+                for dir in &moved_from {
+                    if let Some(base) = index.base_of(dir) {
+                        layout::remove_empty_dirs(dir, base);
+                    }
+                }
+            }
+
             // (미구현) 비디오 다운로드 받기
             // (미구현) 첨부파일 다운로드 받기
             // (미구현) 알림장 텍스트 다운로드 받기
             // (미구현) 댓글 다운로드 받기
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_tag;
+
+    #[test]
+    fn normalize_tag_cleans_class_names() {
+        assert_eq!(normalize_tag("(해바라기반)"), "해바라기반");
+        assert_eq!(normalize_tag("0세반 선생님"), "0세반");
+        assert_eq!(normalize_tag("[해바라기반] 교사"), "해바라기반");
+        assert_eq!(normalize_tag("  꽃잎  1반 "), "꽃잎 1반");
+        assert_eq!(normalize_tag("달님1"), "달님1");
+        assert_eq!(normalize_tag("2024년"), "2024년");
+        assert_eq!(normalize_tag("선생님"), "");
+        assert_eq!(normalize_tag("()"), "");
     }
 }
