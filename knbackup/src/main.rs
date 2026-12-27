@@ -1,5 +1,6 @@
 mod command;
 mod kidsnote;
+mod layout;
 mod logger;
 
 use std::env;
