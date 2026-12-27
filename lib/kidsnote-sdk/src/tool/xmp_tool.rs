@@ -115,6 +115,16 @@ impl XmpTool {
         Ok(true)
     }
 
+    /// 새 XMP 패킷 (동영상 등 다른 형식용)
+    pub fn new_xmp_packet(tags: &XmpTags) -> String {
+        Self::new_packet(&Self::build_block(tags))
+    }
+
+    /// 기존 XMP 패킷에서 knb 블록만 바꾼다
+    pub fn merge_xmp_packet(old: &str, tags: &XmpTags) -> Result<String, AuthError> {
+        Self::merge_packet(old, &Self::build_block(tags))
+    }
+
     fn build_block(tags: &XmpTags) -> String {
         let mut s = String::new();
         s.push_str(BLOCK_BEGIN);

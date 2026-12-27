@@ -2,9 +2,9 @@ use chrono::{DateTime, Utc};
 use clap::Parser;
 use filetime::FileTime;
 use kidsnote_sdk::{
-    auth::error_types::AuthError, child::datatypes::GetReportsParam, options::KidsnoteOptions,
-    resource::datatypes::ResourceImageResponse,
-    tool::{image_tool::ImageTool, xmp_tool::{XmpTags, XmpTool}},
+    auth::error_types::AuthError, center::datatypes::GetNoticesParam, child::datatypes::{GetAlbumsParam, GetReportsParam}, options::KidsnoteOptions,
+    resource::datatypes::{ResourceImageResponse, ResourceVideoResponse},
+    tool::{image_tool::ImageTool, mp4_tool::{self, Mp4Tool}, xmp_tool::{XmpTags, XmpTool}},
     user::datatypes::MeInfoResponse, KidsnoteSdk,
 };
 
@@ -129,6 +129,13 @@ fn normalize_tag(value: &str) -> String {
         .join(" ")
 }
 
+pub struct Enrollment {
+    pub center_id: u64,
+    pub center_name: String,
+    pub class_id: Option<u64>,
+    pub class_name: String,
+}
+
 pub struct DownloadSource {
     pub source_type: String,
     pub source_id: u64,
@@ -141,6 +148,7 @@ pub struct DownloadSource {
     pub child_id: u64,
     pub child_name: String,
     pub attached_images: Vec<ResourceImageResponse>,
+    pub attached_videos: Vec<ResourceVideoResponse>,
 }
 
 impl DownloadSource {
@@ -339,15 +347,38 @@ impl DownloadCommand {
                     }
                     log::info!(target:"myinfo", "[child][{}] center look up.", child.name);
                     let mut center_map = HashMap::new();
+                    let mut enrollments = Vec::new();
                     for enroll in child.enrollment {
                         center_map.entry(enroll.center_id)
-                            .or_insert(enroll.center_name);
+                            .or_insert(enroll.center_name.clone());
+                        if enroll.center_id != 0 {
+                            enrollments.push(Enrollment {
+                                center_id: enroll.center_id,
+                                center_name: enroll.center_name,
+                                class_id: (enroll.belong_to_class != 0).then_some(enroll.belong_to_class),
+                                class_name: enroll.class_name,
+                            });
+                        }
                     }
                     
-                    if let Err(err) = self.step_child_report_download(child.id, child.name.clone(), center_map)
+                    if let Err(err) = self.step_child_report_download(child.id, child.name.clone(), center_map.clone())
                         .await
                     {
                         log::error!(target:"myinfo","step_child_report_download error. {}", err);
+                    }
+
+                    for enroll in &enrollments {
+                        if let Err(err) = self.step_center_notice_download(child.id, child.name.clone(), enroll)
+                            .await
+                        {
+                            log::error!(target:"notice","step_center_notice_download error. {}", err);
+                        }
+                    }
+
+                    if let Err(err) = self.step_child_album_download(child.id, child.name.clone(), &center_map, &enrollments)
+                        .await
+                    {
+                        log::error!(target:"album","step_child_album_download error. {}", err);
                     }
                 }
             }
@@ -380,6 +411,253 @@ impl DownloadCommand {
                 Err(err)
             }
         }
+    }
+
+    /// 날짜 조건 (YYYY-MM-DD). 하나만 주면 그날 하루
+    fn date_range(&self) -> Option<(String, String)> {
+        match (&self.args.date_start, &self.args.date_end) {
+            (Some(s), Some(e)) => Some((s.clone(), e.clone())),
+            (Some(d), None) | (None, Some(d)) => Some((d.clone(), d.clone())),
+            (None, None) => None,
+        }
+    }
+
+    /// 날짜별 조회 목록. 기간이 없으면 [None] (전체)
+    fn query_days(&self) -> Vec<Option<String>> {
+        match self.date_range() {
+            Some((start, end)) => match days_between(&start, &end) {
+                Some(days) => days.into_iter().map(Some).collect(),
+                None => {
+                    log::warn!(target: "report", "invalid date range. start={}, end={}. look up all and filter.", start, end);
+                    vec![None]
+                }
+            },
+            None => vec![None],
+        }
+    }
+
+    /// 공지사항. 원 단위라 지금 다니는 원만 조회된다
+    async fn step_center_notice_download(
+        &mut self,
+        child_id: u64,
+        child_name: String,
+        enroll: &Enrollment,
+    ) -> Result<i32, AuthError> {
+        let center_id = enroll.center_id;
+        let center_name = enroll.center_name.clone();
+        log::info!(target: "notice", "[Child][{}][notice] center={} start.", child_name, center_name);
+        let range = self.date_range();
+        let mut result = 0;
+        // 하루 조회(date)만 있어서 기간이면 날짜마다 조회한다
+        for (i, day) in self.query_days().into_iter().enumerate() {
+            if i > 0 {
+                // 날짜별로 연달아 부르지 않게 조금 쉰다
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        let mut param = GetNoticesParam::new();
+        param.cls = enroll.class_id;
+        param.tz = Some("Asia/Seoul".to_string());
+        param.date = day;
+        // 투표는 끝나면 지워지는 글이라 남기지 않는다
+        param.survey = Some(false);
+        let mut loop_count = 0;
+        loop {
+            loop_count += 1;
+            log::info!(target: "notice", "[Child][{}][notice] look up. page={:?}", child_name, param.page);
+            let mut notices = self.kidsnote_sdk.center().get_notices(center_id, Some(param.clone())).await;
+            for retry in 1..=3 {
+                if notices.is_ok() {
+                    break;
+                }
+                log::warn!(target: "notice", "[Child][{}][notice] look up retry {}.", child_name, retry);
+                tokio::time::sleep(Duration::from_secs(3 * retry)).await;
+                notices = self.kidsnote_sdk.center().get_notices(center_id, Some(param.clone())).await;
+            }
+            let notices = match notices {
+                Ok(notices) => notices,
+                Err(err) => {
+                    log::error!(target: "notice", "[Child][{}][notice] look up error. {}", child_name, err);
+                    return Err(err);
+                }
+            };
+
+            let mut sources = Vec::new();
+            for notice in notices.results {
+                if notice.id == 0 {
+                    log::warn!(target: "notice", "[Child][{}][notice] notice without id skipped.", child_name);
+                    continue;
+                }
+                // 고정 공지처럼 다른 날 글이 섞여 와도 기간 밖은 받지 않는다
+                if let Some((start, end)) = &range {
+                    let day = layout::kst(&notice.created).format("%Y-%m-%d").to_string();
+                    if &day < start || &day > end {
+                        continue;
+                    }
+                }
+                let title = notice.title.clone().unwrap_or_default();
+                let content = notice.content.clone().unwrap_or_default();
+                let body = match (title.trim().is_empty(), content.trim().is_empty()) {
+                    (true, _) => content,
+                    (false, true) => title,
+                    (false, false) => format!("{}\n\n{}", title.trim(), content),
+                };
+                sources.push(DownloadSource {
+                    source_type: String::from("공지사항"),
+                    source_id: notice.id,
+                    report_date: notice.created,
+                    report_content: Some(body),
+                    author_name: notice.author_name,
+                    center_name: Some(center_name.clone()),
+                    class_id: notice.cls,
+                    class_name: normalize_tag(&notice.class_name.clone().unwrap_or_default()),
+                    child_id,
+                    child_name: child_name.clone(),
+                    attached_images: notice.attached_images,
+                    attached_videos: notice.attached_video.into_iter().collect(),
+                });
+                result += 1;
+            }
+            if !sources.is_empty() {
+                self.step_child_report_sourece_download(sources).await;
+            }
+
+            param.page = next_page(&notices.next);
+            if param.page.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if loop_count > 10000 {
+                log::error!(target: "notice", "The loop count is excessive. loop={}", loop_count);
+                break;
+            }
+        }
+        }
+        log::info!(target: "notice", "[Child][{}][notice] center={} end. count={}", child_name, center_name, result);
+        Ok(result)
+    }
+
+    /// 앨범. 알림장처럼 아이 기준으로 전체를 조회하고, 안 되면 지금 원/반 조건으로 조회한다
+    async fn step_child_album_download(
+        &mut self,
+        child_id: u64,
+        child_name: String,
+        center_map: &HashMap<u64, String>,
+        enrollments: &[Enrollment],
+    ) -> Result<i32, AuthError> {
+        let mut total = 0;
+        // 하루 조회(date)만 있어서 기간이면 날짜마다 조회한다
+        for (i, day) in self.query_days().into_iter().enumerate() {
+            if i > 0 {
+                // 날짜별로 연달아 부르지 않게 조금 쉰다
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let mut base = GetAlbumsParam::new();
+            base.child = Some(child_id);
+            base.date = day;
+            match self.album_pages(child_id, &child_name, base.clone(), center_map).await {
+                Ok(count) => total += count,
+                Err((true, err)) => {
+                    log::warn!(target: "album", "[Child][{}][album] look up without center failed, retry by enrollment. {}", child_name, err);
+                    for enroll in enrollments {
+                        let mut param = base.clone();
+                        param.center = Some(enroll.center_id);
+                        param.cls = enroll.class_id;
+                        total += self.album_pages(child_id, &child_name, param, center_map).await.map_err(|(_, e)| e)?;
+                    }
+                }
+                Err((false, err)) => return Err(err),
+            }
+        }
+        log::info!(target: "album", "[Child][{}][album] end. count={}", child_name, total);
+        Ok(total)
+    }
+
+    /// 앨범 페이지를 끝까지 받는다. 에러면 (첫 페이지였는지, 에러)
+    async fn album_pages(
+        &mut self,
+        child_id: u64,
+        child_name: &str,
+        mut param: GetAlbumsParam,
+        center_map: &HashMap<u64, String>,
+    ) -> Result<i32, (bool, AuthError)> {
+        let range = self.date_range();
+        let mut result = 0;
+        let mut loop_count = 0;
+        loop {
+            loop_count += 1;
+            log::info!(target: "album", "[Child][{}][album] look up. page={:?}, center={:?}, cls={:?}", child_name, param.page, param.center, param.cls);
+            let mut items = self.kidsnote_sdk.child().get_albums(child_id, Some(param.clone())).await;
+            for retry in 1..=3 {
+                if items.is_ok() {
+                    break;
+                }
+                log::warn!(target: "album", "[Child][{}][album] look up retry {}.", child_name, retry);
+                tokio::time::sleep(Duration::from_secs(3 * retry)).await;
+                items = self.kidsnote_sdk.child().get_albums(child_id, Some(param.clone())).await;
+            }
+            let items = match items {
+                Ok(items) => items,
+                Err(err) => {
+                    log::error!(target: "album", "[Child][{}][album] look up error. {}", child_name, err);
+                    return Err((loop_count == 1, err));
+                }
+            };
+
+            let mut sources = Vec::new();
+            for item in items.results {
+                if item.id == 0 {
+                    log::warn!(target: "album", "[Child][{}][album] album without id skipped.", child_name);
+                    continue;
+                }
+                // 다른 날 글이 섞여 와도 기간 밖은 받지 않는다
+                if let Some((start, end)) = &range {
+                    let day = layout::kst(&item.created).format("%Y-%m-%d").to_string();
+                    if &day < start || &day > end {
+                        continue;
+                    }
+                }
+                let title = item.title.clone().unwrap_or_default();
+                let content = item.content.clone().unwrap_or_default();
+                let body = match (title.trim().is_empty(), content.trim().is_empty()) {
+                    (true, _) => content,
+                    (false, true) => title,
+                    (false, false) => format!("{}\n\n{}", title.trim(), content),
+                };
+                let center_name = item.center
+                    .and_then(|c| center_map.get(&c).cloned())
+                    .filter(|c| !c.trim().is_empty());
+                sources.push(DownloadSource {
+                    source_type: String::from("앨범"),
+                    source_id: item.id,
+                    report_date: item.created,
+                    report_content: Some(body),
+                    author_name: item.author_name,
+                    center_name,
+                    class_id: item.cls,
+                    class_name: normalize_tag(&item.class_name.clone().unwrap_or_default()),
+                    child_id,
+                    child_name: child_name.to_string(),
+                    attached_images: item.attached_images,
+                    attached_videos: item.attached_videos,
+                });
+                result += 1;
+            }
+            if !sources.is_empty() {
+                self.step_child_report_sourece_download(sources).await;
+            }
+
+            param.page = next_page(&items.next);
+            if param.page.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if loop_count > 10000 {
+                log::error!(target: "album", "The loop count is excessive. loop={}", loop_count);
+                break;
+            }
+        }
+        log::debug!(target: "album", "[Child][{}][album] page end. count={}", child_name, result);
+        Ok(result)
     }
 
     /// 알림장
@@ -461,6 +739,7 @@ impl DownloadCommand {
                                 child_id,
                                 child_name: child_name.clone(),
                                 attached_images: report.attached_images,
+                                attached_videos: report.attached_video.into_iter().collect(),
                             });
                             result += 1;
                         }
@@ -481,7 +760,7 @@ impl DownloadCommand {
                 break;
             }
 
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
 
             if loop_count > 10000 {
                 log::error!("The loop count is excessive. loop={}", loop_count);
@@ -652,9 +931,48 @@ impl DownloadCommand {
                         }
                     } else {
                         log::info!(target: "report", "[Test][Child][{}][report][{}][Image][{}] download.", source.child_name, source.source_id, image.id);
-                        log::error!(target: "report", "Download error. path={}", output_file);
+                        log::debug!(target: "report", "Test mode, not saved. path={}", output_file);
                     }
                     tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+
+            for video in &source.attached_videos {
+                // 연달아 받지 않게 조금 쉰다
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let Some(url) = video.best_url() else {
+                    log::warn!(target: "report", "[Child][{}][{}][{}] video without url skipped.", source.child_name, source.source_type, source.source_id);
+                    continue;
+                };
+                if video.id == 0 {
+                    log::warn!(target: "report", "[Child][{}][{}][{}] video without id skipped.", source.child_name, source.source_type, source.source_id);
+                    continue;
+                }
+                let extension = video_extension(&video.original_file_name, url);
+                let output_file = output_base_path.join(format!("{}_{}.{}", stem, video.id, extension));
+                adopt(&output_file, &format!("_{}.{}", video.id, extension));
+                let Some(output_file) = output_file.to_str() else { continue };
+                if self.args.test {
+                    log::info!(target: "report", "[Test][Child][{}][{}][{}][Video][{}] download. size={}", source.child_name, source.source_type, source.source_id, video.id, video.file_size);
+                    continue;
+                }
+                // 촬영 시각: 원본 파일 이름에 있으면 그것, 없으면 글 작성 시각
+                let created = mp4_tool::time_from_file_name(&video.original_file_name).unwrap_or(source.report_date);
+                match self.kidsnote_sdk.resource().download_video(url, file_time, output_file, Some((&tags, created))).await {
+                    Ok(true) => log::info!(target: "report", "[Child][{}][{}][{}][Video][{}] download.", source.child_name, source.source_type, source.source_id, video.id),
+                    Ok(false) if self.args.retag && Mp4Tool::is_supported(Path::new(output_file)) => {
+                        let path = Path::new(output_file);
+                        match Mp4Tool::apply_to_file(path, &tags, created) {
+                            Ok(true) => {
+                                let _ = filetime::set_file_times(path, file_time, file_time);
+                                log::info!(target: "report", "[Child][{}][{}][{}][Video][{}] retag.", source.child_name, source.source_type, source.source_id, video.id);
+                            }
+                            Ok(false) => log::info!(target: "report", "[Child][{}][{}][{}][Video][{}] retag skip (same).", source.child_name, source.source_type, source.source_id, video.id),
+                            Err(err) => log::error!(target: "report", "[Child][{}][{}][{}][Video][{}] retag error. {}", source.child_name, source.source_type, source.source_id, video.id, err),
+                        }
+                    }
+                    Ok(false) => log::info!(target: "report", "[Child][{}][{}][{}][Video][{}] download skip.", source.child_name, source.source_type, source.source_id, video.id),
+                    Err(err) => log::error!(target: "report", "[Child][{}][{}][{}][Video][{}] download error. {}", source.child_name, source.source_type, source.source_id, video.id, err),
                 }
             }
 
@@ -668,7 +986,6 @@ impl DownloadCommand {
                 }
             }
 
-            // (미구현) 비디오 다운로드 받기
             // (미구현) 첨부파일 다운로드 받기
             // (미구현) 알림장 텍스트 다운로드 받기
             // (미구현) 댓글 다운로드 받기
@@ -676,9 +993,76 @@ impl DownloadCommand {
     }
 }
 
+/// start~end 날짜 목록 (YYYY-MM-DD). 형식이 틀리거나 순서가 거꾸로면 None
+fn days_between(start: &str, end: &str) -> Option<Vec<String>> {
+    let s = chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d").ok()?;
+    let e = chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d").ok()?;
+    if s > e {
+        return None;
+    }
+    Some(s.iter_days().take_while(|d| *d <= e).map(|d| d.format("%Y-%m-%d").to_string()).collect())
+}
+
+/// 동영상 확장자: 원본 파일 이름, 없으면 URL 경로, 그것도 없으면 mp4
+fn video_extension(original_file_name: &str, url: &str) -> String {
+    let from_name = Path::new(original_file_name).extension().and_then(|e| e.to_str());
+    let from_url = reqwest::Url::parse(url).ok().and_then(|u| {
+        Path::new(u.path()).extension().and_then(|e| e.to_str()).map(|e| e.to_string())
+    });
+    from_name
+        .map(|e| e.to_string())
+        .or(from_url)
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "mp4".to_string())
+        .to_lowercase()
+}
+
+/// 다음 페이지 값. 커서 그대로 오거나 URL로 오면 page 값을 꺼낸다
+fn next_page(next: &Option<String>) -> Option<String> {
+    let next = next.as_ref()?.trim();
+    if next.is_empty() {
+        return None;
+    }
+    if next.starts_with("http") {
+        return reqwest::Url::parse(next)
+            .ok()?
+            .query_pairs()
+            .find(|(k, _)| k == "page")
+            .map(|(_, v)| v.to_string());
+    }
+    Some(next.to_string())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::normalize_tag;
+    use super::{days_between, next_page, normalize_tag, video_extension};
+
+    #[test]
+    fn days_between_rules() {
+        assert_eq!(days_between("2026-12-30", "2027-01-02").unwrap(), vec!["2026-12-30", "2026-12-31", "2027-01-01", "2027-01-02"]);
+        assert_eq!(days_between("2026-12-24", "2026-12-24").unwrap(), vec!["2026-12-24"]);
+        assert_eq!(days_between("2026-12-25", "2026-12-24"), None);
+        assert_eq!(days_between("2026/12/24", "2026-12-24"), None);
+    }
+
+    #[test]
+    fn video_extension_rules() {
+        assert_eq!(video_extension("20261224_0.MOV", "https://example.com/a/b.mp4"), "mov");
+        assert_eq!(video_extension("", "https://example.com/a/b.mp4?x=1"), "mp4");
+        assert_eq!(video_extension("noext", "https://example.com/a/b"), "mp4");
+    }
+
+    #[test]
+    fn next_page_cursor_or_url() {
+        assert_eq!(next_page(&None), None);
+        assert_eq!(next_page(&Some("".into())), None);
+        assert_eq!(next_page(&Some("cD0x".into())), Some("cD0x".into()));
+        assert_eq!(
+            next_page(&Some("https://kapi.kidsnote.com/v1/centers/1/notices/?page=cD0y&page_size=10".into())),
+            Some("cD0y".into())
+        );
+        assert_eq!(next_page(&Some("https://kapi.kidsnote.com/v1/centers/1/notices/".into())), None);
+    }
 
     #[test]
     fn normalize_tag_cleans_class_names() {
