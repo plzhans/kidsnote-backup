@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [0.0.8](https://github.com/plzhans/kidsnote-backup/compare/release/v0.0.7...release/v0.0.8) (2026-12-28)
+
+
+### Features
+
+* 아이별로 받는 --child, 첫 폴더를 정하는 --root-dir 옵션 추가 ([8c01de4](https://github.com/plzhans/kidsnote-backup/commit/8c01de4d9d19ab704c02a20e0028187488da7a9c))
+
 ### [0.0.7](https://github.com/plzhans/kidsnote-backup/compare/release/v0.0.6...release/v0.0.7) (2026-12-27)
 
 
