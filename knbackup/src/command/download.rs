@@ -13,7 +13,7 @@ use std::{
 };
 
 use crate::kidsnote::{expand_home, KidsnoteConfigProfile, KnBackupConfig, DEFAULT_OUTPUT_DIR, DEFAULT_OUTPUT_PATH};
-use crate::layout::{self, PathVars};
+use crate::layout::{self, PathVars, RootDir};
 
 #[derive(Parser, Debug, Clone)]
 pub struct DownloadArgs {
@@ -78,6 +78,18 @@ pub struct DownloadArgs {
     /// 폴더 규칙이 바뀐 뒤 기존 파일을 새 위치로 옮긴다 (저장 경로 전체를 훑는다)
     #[arg(long = "migrate")]
     pub migrate: bool,
+
+    /// 이 이름의 아이만 받는다 (키즈노트에 등록된 이름). 없으면 모든 아이
+    #[arg(long = "child", value_name = "Child Name")]
+    pub child: Option<String>,
+
+    /// 저장 경로 바로 아래 첫 폴더 이름. {child}(아이 이름) 등 변수를 쓸 수 있다 (기본 "키즈노트 {child}")
+    #[arg(long = "root-dir", value_name = "Dir Name", conflicts_with = "no_root_dir")]
+    pub root_dir: Option<String>,
+
+    /// 첫 폴더를 만들지 않고 저장 경로 바로 아래에 연도 폴더부터 만든다
+    #[arg(long = "no-root-dir")]
+    pub no_root_dir: bool,
 }
 
 impl DownloadArgs {
@@ -94,6 +106,9 @@ impl DownloadArgs {
             test: false,
             retag: false,
             migrate: false,
+            child: None,
+            root_dir: None,
+            no_root_dir: false,
         }
     }
 
@@ -234,6 +249,11 @@ impl DownloadCommand {
         if let Err(err) = layout::check_template(&self.dir_template()) {
             errors.push(err);
         }
+        if let Some(name) = self.args.root_dir.as_deref() {
+            if let Err(err) = layout::check_root_dir(name) {
+                errors.push(err);
+            }
+        }
         let global_name = if self.args.output_dir.is_some() { "-o" } else { "output.path" };
         if let Err(err) = layout::check_output_dir(global_name, &self.global_base(), write_test) {
             errors.push(err);
@@ -340,7 +360,19 @@ impl DownloadCommand {
                     self.index = Some(index);
                 }
 
+                if let Some(name) = self.args.child.as_deref() {
+                    if !me.children.iter().any(|c| child_selected(Some(name), &c.name)) {
+                        let names: Vec<&str> = me.children.iter().map(|c| c.name.as_str()).collect();
+                        log::error!(target:"myinfo", "--child \"{}\" does not match any child. children={:?}", name, names);
+                        std::process::exit(2);
+                    }
+                }
+
                 for child in me.children {
+                    if !child_selected(self.args.child.as_deref(), &child.name) {
+                        log::info!(target:"myinfo", "[child][{}] skipped by --child.", child.name);
+                        continue;
+                    }
                     if child.id == 0 {
                         log::warn!(target:"myinfo", "child without id skipped.");
                         continue;
@@ -791,6 +823,13 @@ impl DownloadCommand {
                 &self.dir_template(),
                 &PathVars {
                     child: &source.child_name,
+                    root_dir: if self.args.no_root_dir {
+                        RootDir::Omit
+                    } else if let Some(name) = self.args.root_dir.as_deref() {
+                        RootDir::Name(name)
+                    } else {
+                        RootDir::Template
+                    },
                     kind: &source.source_type,
                     center: &center,
                     class: &source.class_name,
@@ -1033,8 +1072,26 @@ fn next_page(next: &Option<String>) -> Option<String> {
     Some(next.to_string())
 }
 
+/// --child가 없으면 모든 아이, 있으면 이름이 같은 아이만
+fn child_selected(filter: Option<&str>, name: &str) -> bool {
+    match filter {
+        Some(f) => f.trim() == name.trim(),
+        None => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::child_selected;
+
+    #[test]
+    fn child_filter_rules() {
+        assert!(child_selected(None, "홍길동"));
+        assert!(child_selected(Some("홍길동"), "홍길동"));
+        assert!(child_selected(Some(" 홍길동 "), "홍길동"));
+        assert!(!child_selected(Some("홍길순"), "홍길동"));
+    }
+
     use super::{days_between, next_page, normalize_tag, video_extension};
 
     #[test]
