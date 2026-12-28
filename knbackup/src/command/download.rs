@@ -1042,18 +1042,23 @@ fn days_between(start: &str, end: &str) -> Option<Vec<String>> {
     Some(s.iter_days().take_while(|d| *d <= e).map(|d| d.format("%Y-%m-%d").to_string()).collect())
 }
 
-/// 동영상 확장자: 원본 파일 이름, 없으면 URL 경로, 그것도 없으면 mp4
+/// 동영상으로 인정하는 확장자
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "3gp", "avi", "mkv", "webm", "wmv"];
+
+/// 동영상 확장자: 원본 파일 이름, 없으면 URL 경로, 그것도 없으면 mp4.
+/// 동영상 확장자가 아니면(예: .data) 다음 후보로 넘어간다
 fn video_extension(original_file_name: &str, url: &str) -> String {
-    let from_name = Path::new(original_file_name).extension().and_then(|e| e.to_str());
-    let from_url = reqwest::Url::parse(url).ok().and_then(|u| {
-        Path::new(u.path()).extension().and_then(|e| e.to_str()).map(|e| e.to_string())
-    });
-    from_name
-        .map(|e| e.to_string())
-        .or(from_url)
-        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or_else(|| "mp4".to_string())
-        .to_lowercase()
+    let known = |e: &str| {
+        let e = e.to_ascii_lowercase();
+        VIDEO_EXTENSIONS.contains(&e.as_str()).then_some(e)
+    };
+    let from_name = Path::new(original_file_name).extension().and_then(|e| e.to_str()).and_then(known);
+    let from_url = || {
+        reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| Path::new(u.path()).extension().and_then(|e| e.to_str()).and_then(known))
+    };
+    from_name.or_else(from_url).unwrap_or_else(|| "mp4".to_string())
 }
 
 /// 다음 페이지 값. 커서 그대로 오거나 URL로 오면 page 값을 꺼낸다
@@ -1107,6 +1112,9 @@ mod tests {
         assert_eq!(video_extension("20261224_0.MOV", "https://example.com/a/b.mp4"), "mov");
         assert_eq!(video_extension("", "https://example.com/a/b.mp4?x=1"), "mp4");
         assert_eq!(video_extension("noext", "https://example.com/a/b"), "mp4");
+        assert_eq!(video_extension("a.data", "https://example.com/a/b.data"), "mp4");
+        assert_eq!(video_extension("a.data", "https://example.com/a/b.MOV"), "mov");
+        assert_eq!(video_extension("a.AVI", "https://example.com/a/b.mp4"), "avi");
     }
 
     #[test]
